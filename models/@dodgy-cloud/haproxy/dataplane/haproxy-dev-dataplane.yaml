@@ -1,5 +1,5 @@
 type: '@dodgy-cloud/haproxy/dataplane'
-typeVersion: 2026.12.14.1
+typeVersion: 2026.12.14.4
 id: 5f7f85f4-2799-4bce-9e61-9323afef84ea
 name: haproxy-dev-dataplane
 version: 1

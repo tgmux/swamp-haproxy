@@ -125,6 +125,30 @@ write.
 servers: ${{ data.latest("lb1", "proxy-app").attributes.servers.filter(s, s.status == "DOWN").map(s, s.name) }}
 ```
 
+### Backend and frontend data
+
+`backend-<name>` and `frontend-<name>` hold the fields the methods set, with
+declared types, plus `config`: the object exactly as the Data Plane API returned
+it, for anything else.
+
+| Resource | Fields                                                                                                      |
+| -------- | ----------------------------------------------------------------------------------------------------------- |
+| Backend  | `name`, `mode`, `balance`, `servers`, `config`, `syncedAt`                                                  |
+| Server   | `name`, `address`, `port`, `weight`, `maxconn`, `check`, `backup`, `ssl`, `verify`, `maintenance`, `config` |
+| Frontend | `name`, `mode`, `defaultBackend`, `binds`, `config`, `syncedAt`                                             |
+| Bind     | `name`, `address`, `port`, `ssl`, `sslCertificate`, `config`                                                |
+
+A field the configuration does not set is `null`; `mode` is `null` when the
+section inherits it from `defaults`. `check`, `backup`, `ssl` and `maintenance`
+are booleans. The backend's `config` leaves out `servers`, and the frontend's
+leaves out `binds`.
+
+```yaml
+# Backup servers in backend app, and a field only config holds
+backups: ${{ data.latest("lb1-config", "backend-app").attributes.servers.filter(s, s.backup == true).map(s, s.name) }}
+from: ${{ data.latest("lb1-config", "backend-app").attributes.config.from }}
+```
+
 ### Instance names
 
 | Data              | Instance name                       | Example                     |
@@ -155,9 +179,14 @@ not renamed or deleted:
   `acl-<id>`, and any path containing `-`, spaces or other characters was stored
   with them turned into `-`. Paths made only of letters, digits, `.`, `_` and
   `/` keep their names.
+- Before 2026.12.14.4, backend and frontend data held the Data Plane API's own
+  fields at the top level (`default_backend`, `balance.algorithm`,
+  `check:
+  "enabled"`, …). They are now under `config`, with the declared
+  fields above alongside; run `sync` to rewrite them.
 
-After upgrading, rerun the method to store the data under its new name, then
-clear the old instance with `swamp data delete` if you no longer need it.
+After upgrading, rerun the method to store the data under its new name or shape,
+then clear any old instance with `swamp data delete` if you no longer need it.
 
 ## Development
 

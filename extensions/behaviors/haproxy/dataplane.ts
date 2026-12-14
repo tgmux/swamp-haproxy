@@ -83,33 +83,58 @@ const BindSpecSchema = z.object({
 /** Accepted bind spec. */
 type BindSpec = z.infer<typeof BindSpecSchema>;
 
+const rawConfig = z.record(z.string(), z.unknown()).describe(
+  "The object exactly as the Data Plane API v3 returned it",
+);
+
+/** A stored server: the fields the methods set, plus the raw object. */
 const ServerObjSchema = z.object({
   name: z.string(),
-  address: z.string().optional(),
-  port: z.number().optional(),
-}).passthrough();
+  address: z.string().nullable(),
+  port: z.number().nullable(),
+  weight: z.number().nullable(),
+  maxconn: z.number().nullable(),
+  check: z.boolean().nullable().describe("Active health checks enabled"),
+  backup: z.boolean().nullable(),
+  ssl: z.boolean().nullable(),
+  verify: z.string().nullable(),
+  maintenance: z.boolean().nullable().describe(
+    "Configured to start in maintenance",
+  ),
+  config: rawConfig,
+});
 
 const BackendSchema = z.object({
   name: z.string(),
-  mode: z.string().optional(),
-  balance: z.object({ algorithm: z.string() }).passthrough().optional(),
+  mode: z.string().nullable(),
+  balance: z.string().nullable().describe("Balance algorithm"),
   servers: z.array(ServerObjSchema),
+  config: rawConfig.describe(
+    "The backend exactly as the Data Plane API v3 returned it, without servers",
+  ),
   syncedAt: z.iso.datetime(),
-}).passthrough();
+});
 
+/** A stored bind: the fields the methods set, plus the raw object. */
 const BindObjSchema = z.object({
   name: z.string(),
-  address: z.string().optional(),
-  port: z.number().optional(),
-}).passthrough();
+  address: z.string().nullable(),
+  port: z.number().nullable(),
+  ssl: z.boolean().nullable(),
+  sslCertificate: z.string().nullable(),
+  config: rawConfig,
+});
 
 const FrontendSchema = z.object({
   name: z.string(),
-  mode: z.string().optional(),
-  default_backend: z.string().optional(),
+  mode: z.string().nullable(),
+  defaultBackend: z.string().nullable(),
   binds: z.array(BindObjSchema),
+  config: rawConfig.describe(
+    "The frontend exactly as the Data Plane API v3 returned it, without binds",
+  ),
   syncedAt: z.iso.datetime(),
-}).passthrough();
+});
 
 const ConfigurationSchema = z.object({
   version: z.number(),
@@ -222,12 +247,81 @@ function children(v: unknown): Obj[] {
   return [];
 }
 
-function backendRecord(b: Obj, now: string): Obj {
-  return { ...b, servers: children(b.servers), syncedAt: now };
+function str(v: unknown): string | null {
+  return typeof v === "string" ? v : null;
 }
 
-function frontendRecord(f: Obj, now: string): Obj {
-  return { ...f, binds: children(f.binds), syncedAt: now };
+function num(v: unknown): number | null {
+  return typeof v === "number" ? v : null;
+}
+
+/** Data Plane `"enabled"`/`"disabled"` (or a boolean) as a boolean. */
+function flag(v: unknown): boolean | null {
+  if (typeof v === "boolean") return v;
+  if (v === "enabled") return true;
+  if (v === "disabled") return false;
+  return null;
+}
+
+function without(o: Obj, key: string): Obj {
+  const { [key]: _drop, ...rest } = o;
+  return rest;
+}
+
+function serverRecord(s: Obj): z.infer<typeof ServerObjSchema> {
+  return {
+    name: String(s.name),
+    address: str(s.address),
+    port: num(s.port),
+    weight: num(s.weight),
+    maxconn: num(s.maxconn),
+    check: flag(s.check),
+    backup: flag(s.backup),
+    ssl: flag(s.ssl),
+    verify: str(s.verify),
+    maintenance: flag(s.maintenance),
+    config: s,
+  };
+}
+
+function bindRecord(b: Obj): z.infer<typeof BindObjSchema> {
+  return {
+    name: String(b.name),
+    address: str(b.address),
+    port: num(b.port),
+    ssl: flag(b.ssl),
+    sslCertificate: str(b.ssl_certificate),
+    config: b,
+  };
+}
+
+function backendRecord(
+  b: Obj,
+  now: string,
+): z.infer<typeof BackendSchema> {
+  const balance = b.balance as Obj | undefined;
+  return {
+    name: String(b.name),
+    mode: str(b.mode),
+    balance: str(balance?.algorithm),
+    servers: children(b.servers).map(serverRecord),
+    config: without(b, "servers"),
+    syncedAt: now,
+  };
+}
+
+function frontendRecord(
+  f: Obj,
+  now: string,
+): z.infer<typeof FrontendSchema> {
+  return {
+    name: String(f.name),
+    mode: str(f.mode),
+    defaultBackend: str(f.default_backend),
+    binds: children(f.binds).map(bindRecord),
+    config: without(f, "binds"),
+    syncedAt: now,
+  };
 }
 
 /**
@@ -340,13 +434,19 @@ async function storeFrontend(
 /** HAProxy Data Plane API behavior: persistent configuration management. */
 export const behavior = {
   type: "@dodgy-cloud/haproxy/dataplane",
-  version: "2026.12.14.2",
+  version: "2026.12.14.4",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
       toVersion: "2026.12.14.2",
       description:
         "Backend and frontend names with : are encoded one-to-one; global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.14.4",
+      description:
+        "Backend and frontend data use declared fields plus a raw config object; global arguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],

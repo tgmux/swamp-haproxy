@@ -226,7 +226,18 @@ Deno.test("upsertBackend creates a backend and servers in one commit", async () 
     assertEquals(web.servers.get("a")!.check, "enabled");
     const [backend, change] = getWrittenResources();
     assertEquals(backend.name, "backend-web");
-    assertEquals((backend.data.servers as unknown[]).length, 2);
+    const stored = behavior.resources.backend.schema.strict().parse(
+      backend.data,
+    );
+    assertEquals(stored.mode, "http");
+    assertEquals(stored.balance, "leastconn");
+    assertEquals(stored.servers.map((x) => [x.name, x.check, x.weight]), [
+      ["a", true, null],
+      ["b", null, 50],
+    ]);
+    assertEquals(stored.servers[0].config.check, "enabled");
+    assertEquals(stored.config.balance, { algorithm: "leastconn" });
+    assertEquals("servers" in stored.config, false);
     assertEquals(change.data.actions, [
       "create backend web",
       "create server a",
@@ -333,7 +344,7 @@ Deno.test("deletes are idempotent", async () => {
 Deno.test("upsertFrontend reconciles binds", async () => {
   const state = newState();
   await withFakeApi(state, async (url) => {
-    const { context } = ctxFor(url);
+    const { context, getWrittenResources } = ctxFor(url);
     await behavior.methods.upsertFrontend.execute({
       name: "fe",
       mode: "http",
@@ -344,6 +355,15 @@ Deno.test("upsertFrontend reconciles binds", async () => {
     const fe = state.frontends.get("fe")!;
     assertEquals([...fe.binds.keys()], [":80", "127.0.0.1:8443"]);
     assertEquals(fe.obj.default_backend, "app");
+    const stored = behavior.resources.frontend.schema.strict().parse(
+      getWrittenResources()[0].data,
+    );
+    assertEquals(stored.defaultBackend, "app");
+    assertEquals(stored.binds.map((b) => [b.name, b.address, b.port]), [
+      [":80", null, 80],
+      ["127.0.0.1:8443", "127.0.0.1", 8443],
+    ]);
+    assertEquals("binds" in stored.config, false);
     await behavior.methods.upsertFrontend.execute({
       name: "fe",
       binds: [{ port: 80 }],
