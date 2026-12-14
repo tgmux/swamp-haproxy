@@ -1,0 +1,10 @@
+type: '@dodgy-cloud/haproxy/runtime'
+typeVersion: 2026.12.14.1
+id: 8c440ee3-7ebf-432f-aea8-4926cd105e26
+name: haproxy-dev-runtime
+version: 1
+tags: {}
+globalArguments:
+  socket: 'tcp://127.0.0.1:19999'
+  timeoutMs: 10000
+methods: {}

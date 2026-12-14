@@ -1,0 +1,11 @@
+swampVersion: 20261211.005349.0
+initializedAt: "2026-12-14T21:23:46.954Z"
+repoId: 7c253bdd-61b2-4373-b4fc-3f70e454752e
+tools:
+  - claude
+defaultVault: default
+gitignoreManaged: true
+datastore:
+  type: filesystem
+  path: .swamp/commits
+  format: 3
