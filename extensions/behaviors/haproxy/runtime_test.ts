@@ -174,7 +174,7 @@ Deno.test("setServerState sends the command and stores the server", async () => 
       );
       assertEquals(commands[0], "set server app/s1 state drain");
       const [w] = getWrittenResources();
-      assertEquals(w.name, "server-app-s1");
+      assertEquals(w.name, "server-s1@app");
       assertEquals(w.data.status, "DRAIN");
       assertEquals(w.data.backend, "app");
     },
@@ -343,7 +343,7 @@ Deno.test("removeServer on a missing server only clears stored data", async () =
       context,
     );
     assertEquals(commands, ["show stat"]);
-    assertEquals(getDeletedResources(), ["server-api-gone"]);
+    assertEquals(getDeletedResources(), ["server-gone@api"]);
   });
 });
 

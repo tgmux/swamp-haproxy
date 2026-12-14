@@ -20,7 +20,7 @@ import {
   withTx,
   withVersion,
 } from "./_lib/dataplane_client.ts";
-import { slug } from "./_lib/names.ts";
+import { nameKey } from "./_lib/names.ts";
 
 /** Connection settings shared by every method. */
 const GlobalArgsSchema = z.object({
@@ -318,7 +318,7 @@ async function storeBackend(
   const b = await client.get<Obj>(`${paths.backend(name)}?full_section=true`);
   return ctx.writeResource(
     "backend",
-    `backend-${slug(name)}`,
+    `backend-${nameKey(name)}`,
     backendRecord(b, new Date().toISOString()),
   );
 }
@@ -332,7 +332,7 @@ async function storeFrontend(
   const f = await client.get<Obj>(`${paths.frontend(name)}?full_section=true`);
   return ctx.writeResource(
     "frontend",
-    `frontend-${slug(name)}`,
+    `frontend-${nameKey(name)}`,
     frontendRecord(f, new Date().toISOString()),
   );
 }
@@ -340,8 +340,16 @@ async function storeFrontend(
 /** HAProxy Data Plane API behavior: persistent configuration management. */
 export const behavior = {
   type: "@dodgy-cloud/haproxy/dataplane",
-  version: "2026.12.14.1",
+  version: "2026.12.14.2",
   globalArguments: GlobalArgsSchema,
+  upgrades: [
+    {
+      toVersion: "2026.12.14.2",
+      description:
+        "Backend and frontend names with : are encoded one-to-one; global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   resources: {
     info: {
       description: "Data Plane API and HAProxy process information",
@@ -460,7 +468,7 @@ export const behavior = {
           handles.push(
             await ctx.writeResource(
               "backend",
-              `backend-${slug(String(b.name))}`,
+              `backend-${nameKey(String(b.name))}`,
               backendRecord(b, now),
             ),
           );
@@ -469,7 +477,7 @@ export const behavior = {
           handles.push(
             await ctx.writeResource(
               "frontend",
-              `frontend-${slug(String(f.name))}`,
+              `frontend-${nameKey(String(f.name))}`,
               frontendRecord(f, now),
             ),
           );
@@ -482,12 +490,12 @@ export const behavior = {
           | undefined;
         for (const old of previous?.backends ?? []) {
           if (!backendNames.includes(old)) {
-            await ctx.deleteResource?.(`backend-${slug(old)}`);
+            await ctx.deleteResource?.(`backend-${nameKey(old)}`);
           }
         }
         for (const old of previous?.frontends ?? []) {
           if (!frontendNames.includes(old)) {
-            await ctx.deleteResource?.(`frontend-${slug(old)}`);
+            await ctx.deleteResource?.(`frontend-${nameKey(old)}`);
           }
         }
         handles.push(
@@ -632,7 +640,7 @@ export const behavior = {
           },
         );
         checkReload(ctx, reload, `Deleting backend ${args.name}`);
-        await ctx.deleteResource?.(`backend-${slug(args.name)}`);
+        await ctx.deleteResource?.(`backend-${nameKey(args.name)}`);
         return {
           dataHandles: [
             await writeChange(
@@ -863,7 +871,7 @@ export const behavior = {
           },
         );
         checkReload(ctx, reload, `Deleting frontend ${args.name}`);
-        await ctx.deleteResource?.(`frontend-${slug(args.name)}`);
+        await ctx.deleteResource?.(`frontend-${nameKey(args.name)}`);
         return {
           dataHandles: [
             await writeChange(

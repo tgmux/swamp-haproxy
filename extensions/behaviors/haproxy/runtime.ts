@@ -28,7 +28,7 @@ import {
   type RuntimeSender,
   serverRef,
 } from "./_lib/runtime_client.ts";
-import { slug } from "./_lib/names.ts";
+import { nameKey, serverKey, slug } from "./_lib/names.ts";
 
 /** Connection settings shared by every method. */
 const GlobalArgsSchema = z.object({
@@ -270,7 +270,7 @@ async function findServer(
   ) ?? null;
 }
 
-/** Re-read a server and store it as `server-<backend>-<server>`. */
+/** Re-read a server and store it as `server-<server>@<backend>`. */
 async function writeServer(
   ctx: Ctx,
   send: RuntimeSender,
@@ -289,7 +289,7 @@ async function writeServer(
 }
 
 function serverInstance(backend: string, server: string): string {
-  return `server-${slug(backend)}-${slug(server)}`;
+  return `server-${serverKey(backend, server)}`;
 }
 
 /** Resolve a map/ACL ref to its listing entry, if HAProxy has it. */
@@ -357,8 +357,16 @@ async function writeAcl(
 /** HAProxy Runtime API behavior: live stats and live changes. */
 export const behavior = {
   type: "@dodgy-cloud/haproxy/runtime",
-  version: "2026.12.14.1",
+  version: "2026.12.14.2",
   globalArguments: GlobalArgsSchema,
+  upgrades: [
+    {
+      toVersion: "2026.12.14.2",
+      description:
+        "Server instances are named server-<server>@<backend>; global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   resources: {
     info: {
       description: "HAProxy process information from `show info`",
@@ -381,7 +389,7 @@ export const behavior = {
     },
     server: {
       description:
-        "One server's live state after a change (instance server-<backend>-<server>)",
+        "One server's live state after a change (instance server-<server>@<backend>)",
       schema: ServerSchema,
       lifetime: "infinite",
       garbageCollection: 20,
@@ -500,7 +508,7 @@ export const behavior = {
         const handles: { name: string }[] = [];
         for (const [name, list] of byProxy) {
           handles.push(
-            await ctx.writeResource("proxy", `proxy-${slug(name)}`, {
+            await ctx.writeResource("proxy", `proxy-${nameKey(name)}`, {
               name,
               frontend: list.find((r) => r.type === "frontend") ?? null,
               backend: list.find((r) => r.type === "backend") ?? null,
@@ -516,7 +524,7 @@ export const behavior = {
             | undefined;
           for (const old of previous?.proxies ?? []) {
             if (!byProxy.has(old)) {
-              await ctx.deleteResource?.(`proxy-${slug(old)}`);
+              await ctx.deleteResource?.(`proxy-${nameKey(old)}`);
             }
           }
           const servers = rows.filter((r) => r.type === "server");

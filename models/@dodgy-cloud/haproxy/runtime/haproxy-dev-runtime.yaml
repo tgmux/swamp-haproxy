@@ -1,5 +1,5 @@
 type: '@dodgy-cloud/haproxy/runtime'
-typeVersion: 2026.12.14.1
+typeVersion: 2026.12.14.2
 id: 8c440ee3-7ebf-432f-aea8-4926cd105e26
 name: haproxy-dev-runtime
 version: 1

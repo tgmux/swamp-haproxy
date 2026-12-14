@@ -3,15 +3,15 @@
 Manage [HAProxy](https://www.haproxy.org/) from swamp. The extension has two
 behavior types, one for each of HAProxy's management interfaces:
 
-| Type                             | Talks to                        | Use it for                                                                                                     |
-| -------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `@dodgy-cloud/haproxy/runtime`   | Runtime API (the admin socket)  | Live stats; draining servers, weights, addresses, health checks; dynamic servers; map and ACL entries          |
-| `@dodgy-cloud/haproxy/dataplane` | Data Plane API v3 (REST)        | The persistent configuration: backends, servers, frontends and binds, written to `haproxy.cfg` and reloaded    |
+| Type                             | Talks to                       | Use it for                                                                                                  |
+| -------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `@dodgy-cloud/haproxy/runtime`   | Runtime API (the admin socket) | Live stats; draining servers, weights, addresses, health checks; dynamic servers; map and ACL entries       |
+| `@dodgy-cloud/haproxy/dataplane` | Data Plane API v3 (REST)       | The persistent configuration: backends, servers, frontends and binds, written to `haproxy.cfg` and reloaded |
 
 Runtime API changes apply instantly with no reload but are **not persisted**:
-they are lost when HAProxy restarts, and map/ACL edits do not rewrite the
-files they were loaded from. Use the Data Plane behavior for anything that
-must survive a restart.
+they are lost when HAProxy restarts, and map/ACL edits do not rewrite the files
+they were loaded from. Use the Data Plane behavior for anything that must
+survive a restart.
 
 ## Installation
 
@@ -61,13 +61,13 @@ swamp behavior run lb1 setMapEntry --input map=/etc/haproxy/maps/hosts.map \
 | `deleteAclEntry`       | Remove a pattern; idempotent                                                  |
 | `command`              | Send any Runtime API command and store its output                             |
 
-Every argument sent to HAProxy is escaped, so a value cannot add further
-words or commands; `command` is the only method that sends text as written.
-Changes are checked first by the `admin-socket` pre-flight check, which
-fails when the socket is unreachable or is not `level admin`.
+Every argument sent to HAProxy is escaped, so a value cannot add further words
+or commands; `command` is the only method that sends text as written. Changes
+are checked first by the `admin-socket` pre-flight check, which fails when the
+socket is unreachable or is not `level admin`.
 
-Map keys that contain spaces are stored correctly, but `show map` cannot
-show where such a key ends, so `getMap` splits it at the first space.
+Map keys that contain spaces are stored correctly, but `show map` cannot show
+where such a key ends, so `getMap` splits it at the first space.
 
 ## Data Plane API
 
@@ -89,15 +89,15 @@ swamp behavior run lb1-config upsertFrontend --input name=www --input defaultBac
   --input 'binds=[{"port":80}]'
 ```
 
-| Method                             | What it does                                                                   |
-| ---------------------------------- | ------------------------------------------------------------------------------ |
-| `info`                             | API and HAProxy versions, uptime, configuration version                        |
-| `sync`                             | Every backend and frontend into `backend-<name>` / `frontend-<name>` resources |
-| `getRawConfig`                     | `haproxy.cfg` as a stored text file                                            |
-| `upsertBackend`                    | Create/update a backend; with `servers`, make its servers match                |
-| `upsertServer`, `deleteServer`     | One server, leaving the backend's others alone                                 |
-| `upsertFrontend`                   | Create/update a frontend; with `binds`, make its binds match                   |
-| `deleteBackend`, `deleteFrontend`  | Remove a section; idempotent                                                   |
+| Method                            | What it does                                                                   |
+| --------------------------------- | ------------------------------------------------------------------------------ |
+| `info`                            | API and HAProxy versions, uptime, configuration version                        |
+| `sync`                            | Every backend and frontend into `backend-<name>` / `frontend-<name>` resources |
+| `getRawConfig`                    | `haproxy.cfg` as a stored text file                                            |
+| `upsertBackend`                   | Create/update a backend; with `servers`, make its servers match                |
+| `upsertServer`, `deleteServer`    | One server, leaving the backend's others alone                                 |
+| `upsertFrontend`                  | Create/update a frontend; with `binds`, make its binds match                   |
+| `deleteBackend`, `deleteFrontend` | Remove a section; idempotent                                                   |
 
 How writes behave:
 
@@ -105,18 +105,18 @@ How writes behave:
   together, so HAProxy reloads at most once.
 - **No-op runs do not reload.** When nothing differs, the transaction is
   discarded; the `change` resource records `changed: false`.
-- **Merge semantics.** Fields you leave out keep their current values. Any
-  other Data Plane API v3 field can be set through `options` (e.g.
+- **Merge semantics.** Fields you leave out keep their current values. Any other
+  Data Plane API v3 field can be set through `options` (e.g.
   `{"adv_check":"httpchk","httpchk_params":{"method":"GET","uri":"/healthz"}}`);
   a `null` there removes the field.
 - **Pruning.** When `servers` (or `binds`) is given, children not listed are
   deleted unless `pruneServers` (`pruneBinds`) is `false`.
-- **Reloads are awaited.** A failed reload fails the method. Configure the
-  Data Plane API with HAProxy's master socket (`master_runtime`), or it
-  cannot detect failed reloads.
+- **Reloads are awaited.** A failed reload fails the method. Configure the Data
+  Plane API with HAProxy's master socket (`master_runtime`), or it cannot detect
+  failed reloads.
 
-The `api-reachable` pre-flight check verifies the URL and credentials before
-any write.
+The `api-reachable` pre-flight check verifies the URL and credentials before any
+write.
 
 ## Using the data
 
@@ -124,6 +124,26 @@ any write.
 # In a workflow: drain every server the last stats run saw as DOWN
 servers: ${{ data.latest("lb1", "proxy-app").attributes.servers.filter(s, s.status == "DOWN").map(s, s.name) }}
 ```
+
+### Instance names
+
+| Data              | Instance name                       | Example                     |
+| ----------------- | ----------------------------------- | --------------------------- |
+| One server        | `server-<server>@<backend>`         | `server-web1@app`           |
+| One proxy (stats) | `proxy-<name>`                      | `proxy-app`                 |
+| Backend, frontend | `backend-<name>`, `frontend-<name>` | `backend-app`               |
+| Map / ACL         | `map-<file>`, `acl-<file>`          | `map-etc-haproxy-hosts.map` |
+
+Proxy and server names keep their letters, digits, `.`, `_` and `-`; any other
+character (in practice `:`) becomes `~` plus its hex code, as does a final `.`,
+so `a:b` is stored as `a~3ab`. Two different names, or two different
+backend/server pairs, never share an instance. Map and ACL file paths are
+shortened by replacing `/` and other characters with `-`.
+
+Versions before 2026.12.14.2 named servers `server-<backend>-<server>`. Data
+stored under those names is not renamed or deleted; after upgrading, rerun a
+server method to store the server under its new name, then clear the old
+instance with `swamp data delete` if you no longer need it.
 
 ## Development
 
