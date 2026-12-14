@@ -1,6 +1,6 @@
 manifestVersion: 1
 name: "@dodgy-cloud/haproxy"
-version: 2026.12.14.2
+version: 2026.12.14.3
 license: MIT
 repository: https://github.com/tgmux/swamp-haproxy
 description: "Manage HAProxy from swamp: live stats, server state, weights, dynamic servers, maps and ACLs through the Runtime API, and backends, servers, frontends and binds through the Data Plane API v3 with transactional, reload-aware writes."

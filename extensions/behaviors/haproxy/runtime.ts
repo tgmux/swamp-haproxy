@@ -28,7 +28,7 @@ import {
   type RuntimeSender,
   serverRef,
 } from "./_lib/runtime_client.ts";
-import { nameKey, serverKey, slug } from "./_lib/names.ts";
+import { nameKey, patternKey, serverKey } from "./_lib/names.ts";
 
 /** Connection settings shared by every method. */
 const GlobalArgsSchema = z.object({
@@ -313,7 +313,7 @@ async function lookupPattern(
 }
 
 function patternInstance(kind: "map" | "acl", ref: string): string {
-  return `${kind}-${slug(ref)}`;
+  return `${kind}-${patternKey(ref)}`;
 }
 
 /** Read and store a map as `map-<ref>`. */
@@ -357,13 +357,19 @@ async function writeAcl(
 /** HAProxy Runtime API behavior: live stats and live changes. */
 export const behavior = {
   type: "@dodgy-cloud/haproxy/runtime",
-  version: "2026.12.14.2",
+  version: "2026.12.14.3",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
       toVersion: "2026.12.14.2",
       description:
         "Server instances are named server-<server>@<backend>; global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.14.3",
+      description:
+        "Map and ACL instances are named one-to-one from their file path; global arguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],

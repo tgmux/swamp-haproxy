@@ -132,18 +132,32 @@ servers: ${{ data.latest("lb1", "proxy-app").attributes.servers.filter(s, s.stat
 | One server        | `server-<server>@<backend>`         | `server-web1@app`           |
 | One proxy (stats) | `proxy-<name>`                      | `proxy-app`                 |
 | Backend, frontend | `backend-<name>`, `frontend-<name>` | `backend-app`               |
-| Map / ACL         | `map-<file>`, `acl-<file>`          | `map-etc-haproxy-hosts.map` |
+| Map, ACL by path  | `map-<path>`, `acl-<path>`          | `map-etc-haproxy-hosts.map` |
+| Map, ACL by id    | `map-@<id>`, `acl-@<id>`            | `acl-@3`                    |
 
 Proxy and server names keep their letters, digits, `.`, `_` and `-`; any other
 character (in practice `:`) becomes `~` plus its hex code, as does a final `.`,
-so `a:b` is stored as `a~3ab`. Two different names, or two different
-backend/server pairs, never share an instance. Map and ACL file paths are
-shortened by replacing `/` and other characters with `-`.
+so `a:b` is stored as `a~3ab`.
 
-Versions before 2026.12.14.2 named servers `server-<backend>-<server>`. Data
-stored under those names is not renamed or deleted; after upgrading, rerun a
-server method to store the server under its new name, then clear the old
-instance with `swamp data delete` if you no longer need it.
+Map and ACL paths drop their leading `/` and turn each further `/` into `-`.
+Letters, digits, `.` and `_` are kept; any other character, `-` included,
+becomes `~` plus its hex code, so `/etc/haproxy/allow-list.acl` is stored as
+`acl-etc-haproxy-allow~2dlist.acl`.
+
+Two different names, backend/server pairs or map/ACL refs never share an
+instance.
+
+Older versions named things differently, and data stored under the old names is
+not renamed or deleted:
+
+- Before 2026.12.14.2, servers were `server-<backend>-<server>`.
+- Before 2026.12.14.3, maps and ACLs referenced by id were `map-<id>` and
+  `acl-<id>`, and any path containing `-`, spaces or other characters was stored
+  with them turned into `-`. Paths made only of letters, digits, `.`, `_` and
+  `/` keep their names.
+
+After upgrading, rerun the method to store the data under its new name, then
+clear the old instance with `swamp data delete` if you no longer need it.
 
 ## Development
 
