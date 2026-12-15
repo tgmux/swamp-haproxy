@@ -7,6 +7,7 @@ import {
 import { createModelTestContext } from "jsr:@swamp-club/swamp-testing@0.20261211.92";
 import { behavior } from "./runtime.ts";
 import {
+  createSshSender,
   escapeWord,
   parseEndpoint,
   parseMapEntries,
@@ -84,7 +85,7 @@ async function withFakeRuntime(
  */
 function ctxFor(socket: string, extra: Record<string, unknown> = {}) {
   const t = createModelTestContext({
-    globalArgs: { socket, timeoutMs: 2000 },
+    globalArgs: { socket, timeoutMs: 2000, sshBecome: false },
     ...extra,
   });
   const deleted: string[] = [];
@@ -123,6 +124,191 @@ Deno.test("parseEndpoint accepts unix and tcp forms", () => {
   assertThrows(() => parseEndpoint("tcp://host:70000"));
 });
 
+Deno.test("parseEndpoint accepts ssh:// and refuses unsafe remote paths", () => {
+  assertEquals(
+    parseEndpoint("ssh://majel@lb1.example.com/run/haproxy/admin.sock"),
+    {
+      transport: "ssh",
+      user: "majel",
+      hostname: "lb1.example.com",
+      port: null,
+      path: "/run/haproxy/admin.sock",
+    },
+  );
+  assertEquals(parseEndpoint("ssh://[fd00::1]:2222/run/admin.sock"), {
+    transport: "ssh",
+    user: null,
+    hostname: "fd00::1",
+    port: 2222,
+    path: "/run/admin.sock",
+  });
+  for (
+    const bad of [
+      "ssh://lb1",
+      "ssh://lb1/run/a b.sock",
+      "ssh://lb1/run/a;reboot",
+      "ssh://lb1/run/a,fork",
+      "ssh://lb1/run/$(id)",
+      "ssh://lb1/run/../etc/x",
+      "ssh://-oProxyCommand=x/run/a.sock",
+      "ssh://bad user@lb1/run/a.sock",
+      "ssh://lb1:99999/run/a.sock",
+    ]
+  ) assertThrows(() => parseEndpoint(bad), Error, undefined, bad);
+});
+
+/**
+ * Run `fn` with a fake ssh client: it records its arguments, stdin and the
+ * known_hosts file it was given, then prints `reply` and exits with `code`.
+ */
+async function withFakeSsh(
+  reply: string,
+  code: number,
+  fn: (
+    ssh: string,
+    log: () => Promise<{ args: string[]; stdin: string; knownHosts: string }>,
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir();
+  try {
+    const ssh = `${dir}/ssh`;
+    await Deno.writeTextFile(`${dir}/reply`, reply);
+    await Deno.writeTextFile(
+      ssh,
+      `#!/bin/sh
+for a in "$@"; do printf '%s\\n' "$a"; done > "${dir}/args"
+cat > "${dir}/stdin"
+kh=$(printf '%s\\n' "$@" | sed -n 's/^UserKnownHostsFile=//p')
+[ -n "$kh" ] && cp "$kh" "${dir}/known_hosts"
+cat "${dir}/reply"
+[ ${code} = 0 ] || echo "boom from fake ssh" >&2
+exit ${code}
+`,
+    );
+    await Deno.chmod(ssh, 0o755);
+    await fn(ssh, async () => ({
+      args: (await Deno.readTextFile(`${dir}/args`)).trimEnd().split("\n"),
+      stdin: await Deno.readTextFile(`${dir}/stdin`),
+      knownHosts: await Deno.readTextFile(`${dir}/known_hosts`).catch(() => ""),
+    }));
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+const SSH_EP = {
+  transport: "ssh" as const,
+  user: "majel",
+  hostname: "lb1.example.com",
+  port: 2222,
+  path: "/run/haproxy/admin.sock",
+};
+
+Deno.test("ssh sender pins host keys, uses sudo and sends the command on stdin", async () => {
+  await withFakeSsh("admin\n", 0, async (ssh, log) => {
+    const send = createSshSender(SSH_EP, {
+      sshCommand: ssh,
+      identityFile: "/keys/id",
+      hostKeys: ["ssh-ed25519 AAAAC3Nza= root@lb1", ""],
+      become: true,
+    }, 3000);
+    assertEquals(await send("show cli level"), "admin\n");
+    const { args, stdin, knownHosts } = await log();
+    assertEquals(stdin, "show cli level\n");
+    assertEquals(
+      knownHosts,
+      "lb1.example.com ssh-ed25519 AAAAC3Nza= root@lb1\n",
+    );
+    for (
+      const want of [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "GlobalKnownHostsFile=/dev/null",
+        "HostKeyAlias=lb1.example.com",
+        "IdentitiesOnly=yes",
+      ]
+    ) assert(args.includes(want), want);
+    assertEquals(args.slice(args.indexOf("-i"), args.indexOf("-i") + 2), [
+      "-i",
+      "/keys/id",
+    ]);
+    assertEquals(args.slice(args.indexOf("-p"), args.indexOf("-p") + 2), [
+      "-p",
+      "2222",
+    ]);
+    assertEquals(args.slice(args.indexOf("-l"), args.indexOf("-l") + 2), [
+      "-l",
+      "majel",
+    ]);
+    assertEquals(args.slice(-3), [
+      "--",
+      "lb1.example.com",
+      "sudo -n socat -t 3 -T 3 - UNIX-CONNECT:/run/haproxy/admin.sock",
+    ]);
+  });
+});
+
+Deno.test("ssh sender without host keys relies on known_hosts and no sudo", async () => {
+  await withFakeSsh("ok\n", 0, async (ssh, log) => {
+    const send = createSshSender({ ...SSH_EP, user: null, port: null }, {
+      sshCommand: ssh,
+    }, 10_000);
+    await send("show info");
+    const { args, knownHosts } = await log();
+    assertEquals(knownHosts, "");
+    assert(
+      !args.includes("-l") && !args.includes("-p") && !args.includes("-i"),
+    );
+    assert(args.includes("StrictHostKeyChecking=yes"));
+    assertEquals(
+      args.at(-1),
+      "socat -t 10 -T 10 - UNIX-CONNECT:/run/haproxy/admin.sock",
+    );
+  });
+});
+
+Deno.test("ssh sender reports SSH and remote failures", async () => {
+  await withFakeSsh("", 255, async (ssh) => {
+    const send = createSshSender(SSH_EP, { sshCommand: ssh }, 2000);
+    await assertRejects(
+      () => send("show info"),
+      Error,
+      "SSH to lb1.example.com failed: boom",
+    );
+  });
+  await withFakeSsh("", 1, async (ssh) => {
+    const send = createSshSender(SSH_EP, { sshCommand: ssh }, 2000);
+    await assertRejects(
+      () => send("show info"),
+      Error,
+      "(/run/haproxy/admin.sock) failed: boom",
+    );
+  });
+  assertThrows(() =>
+    createSshSender(SSH_EP, { hostKeys: ["ssh-ed25519 AAAA\nevil x"] }, 2000)
+  );
+});
+
+Deno.test("ssh sender reports ssh's own error when it exits before reading the command", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const ssh = `${dir}/ssh`;
+    await Deno.writeTextFile(
+      ssh,
+      "#!/bin/sh\nexec 0<&-\necho 'Host key verification failed.' >&2\nexit 255\n",
+    );
+    await Deno.chmod(ssh, 0o755);
+    const send = createSshSender(SSH_EP, { sshCommand: ssh }, 2000);
+    await assertRejects(
+      () => send("show info"),
+      Error,
+      "SSH to lb1.example.com failed: Host key verification failed.",
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("parsers read HAProxy's text formats", () => {
   const rows = parseStatCsv(
     statCsv([statRow("app", "s1", 2, "UP", { weight: 10 })]),
@@ -147,7 +333,8 @@ Deno.test("parsers read HAProxy's text formats", () => {
 
 Deno.test("info stores parsed process information", async () => {
   await withFakeRuntime(
-    () => "Name: HAProxy\nVersion: 3.2.28\nPid: 7\nUptime_sec: 42\nCurrConns: 3\n\n",
+    () =>
+      "Name: HAProxy\nVersion: 3.2.28\nPid: 7\nUptime_sec: 42\nCurrConns: 3\n\n",
     async (socket) => {
       const { context, getWrittenResources } = ctxFor(socket);
       await behavior.methods.info.execute({}, context);
@@ -215,7 +402,9 @@ Deno.test("setMapEntry escapes words and falls back to add", async () => {
   await withFakeRuntime(
     (cmd) => {
       if (cmd.startsWith("set map")) return "entry not found.\n\n";
-      if (cmd === "show map") return `6 (${map}) pattern loaded entry_cnt=1\n\n`;
+      if (cmd === "show map") {
+        return `6 (${map}) pattern loaded entry_cnt=1\n\n`;
+      }
       if (cmd.startsWith("show map ")) return "0x1 a\\;b x\n\n";
       return "\n";
     },
@@ -239,7 +428,9 @@ Deno.test("addAclEntry does not add a value that is already present", async () =
   const acl = "/etc/haproxy/block.acl";
   await withFakeRuntime(
     (cmd) => {
-      if (cmd === "show acl") return `0 (${acl}) pattern loaded entry_cnt=1\n\n`;
+      if (cmd === "show acl") {
+        return `0 (${acl}) pattern loaded entry_cnt=1\n\n`;
+      }
       if (cmd.startsWith("show acl ")) return "0x1 192.0.2.10\n\n";
       return "unexpected\n";
     },
@@ -386,13 +577,13 @@ Deno.test("stats writes one resource per proxy and prunes vanished ones", async 
 Deno.test("admin-socket check fails on a non-admin socket", async () => {
   await withFakeRuntime(() => "operator\n", async (socket) => {
     const result = await behavior.checks["admin-socket"].execute({
-      globalArgs: { socket, timeoutMs: 2000 },
+      globalArgs: { socket, timeoutMs: 2000, sshBecome: false },
     });
     assertEquals(result.pass, false);
   });
   await withFakeRuntime(() => "admin\n", async (socket) => {
     const result = await behavior.checks["admin-socket"].execute({
-      globalArgs: { socket, timeoutMs: 2000 },
+      globalArgs: { socket, timeoutMs: 2000, sshBecome: false },
     });
     assertEquals(result.pass, true);
   });

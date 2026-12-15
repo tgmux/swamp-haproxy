@@ -9,10 +9,35 @@
  * @module
  */
 
-/** Where the Runtime API listens: a unix socket path or a TCP endpoint. */
+/**
+ * Where the Runtime API listens: a local unix socket, a TCP endpoint, or a
+ * unix socket on another host reached over SSH.
+ */
 export type RuntimeEndpoint =
   | { transport: "unix"; path: string }
-  | { transport: "tcp"; hostname: string; port: number };
+  | { transport: "tcp"; hostname: string; port: number }
+  | {
+    transport: "ssh";
+    user: string | null;
+    hostname: string;
+    port: number | null;
+    path: string;
+  };
+
+/** How to reach an `ssh://` endpoint. Unused for unix and TCP sockets. */
+export interface SshOptions {
+  /** Private key to authenticate with; the SSH client's defaults otherwise. */
+  identityFile?: string;
+  /**
+   * Public host keys (`<type> <base64> [comment]`) to accept, and no others.
+   * When empty, the host must already be in the user's known_hosts.
+   */
+  hostKeys?: string[];
+  /** Run socat with `sudo -n`, for a socket only root can open. */
+  become?: boolean;
+  /** The ssh client to run; tests replace it. */
+  sshCommand?: string;
+}
 
 /** Sends one Runtime API command and resolves with HAProxy's raw reply. */
 export type RuntimeSender = (command: string) => Promise<string>;
@@ -37,10 +62,12 @@ const MAX_REPLY_BYTES = 64 * 1024 * 1024;
 
 /**
  * Parse a socket address. Accepts `unix:///path`, `unix:/path`, a bare
- * absolute path, `tcp://host:port` or `host:port`.
+ * absolute path, `tcp://host:port`, `host:port`, or
+ * `ssh://[user@]host[:port]/path` for a unix socket on another host.
  */
 export function parseEndpoint(socket: string): RuntimeEndpoint {
   const s = socket.trim();
+  if (s.startsWith("ssh://")) return sshEndpoint(socket, s.slice(6));
   if (s.startsWith("unix://")) return unixEndpoint(s.slice("unix://".length));
   if (s.startsWith("unix:")) return unixEndpoint(s.slice("unix:".length));
   if (s.startsWith("/")) return unixEndpoint(s);
@@ -65,12 +92,205 @@ function unixEndpoint(path: string): RuntimeEndpoint {
   return { transport: "unix", path };
 }
 
+const SSH_USER = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const SSH_HOST = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
+/**
+ * Remote socket paths are passed to the remote shell and to socat's address
+ * syntax, so only characters neither treats specially are allowed.
+ */
+const REMOTE_PATH = /^\/[A-Za-z0-9._\/@+-]+$/;
+
+function sshEndpoint(socket: string, rest: string): RuntimeEndpoint {
+  const m = rest.match(
+    /^(?:([^@/]+)@)?(\[[^\]]+\]|[^:/]+)(?::(\d{1,5}))?(\/.*)$/,
+  );
+  if (!m) {
+    throw new Error(
+      `Invalid socket "${socket}": use ssh://[user@]host[:port]/path/to/admin.sock`,
+    );
+  }
+  const [, user, rawHost, rawPort, path] = m;
+  if (user !== undefined && !SSH_USER.test(user)) {
+    throw new Error(`Invalid SSH user "${user}" in socket "${socket}"`);
+  }
+  const hostname = rawHost.replace(/^\[|\]$/g, "");
+  if (!SSH_HOST.test(hostname) && !/^[0-9A-Fa-f:.]+$/.test(hostname)) {
+    throw new Error(`Invalid SSH host "${rawHost}" in socket "${socket}"`);
+  }
+  const port = rawPort === undefined ? null : Number(rawPort);
+  if (port !== null && (port < 1 || port > 65535)) {
+    throw new Error(`Invalid port in socket "${socket}"`);
+  }
+  if (!REMOTE_PATH.test(path) || path.split("/").includes("..")) {
+    throw new Error(
+      `Invalid remote socket path "${path}": use an absolute path of letters, digits and . _ / @ + -`,
+    );
+  }
+  return { transport: "ssh", user: user ?? null, hostname, port, path };
+}
+
+/**
+ * Build a sender for `endpoint`: a direct socket connection for unix and TCP
+ * endpoints, an SSH session per command for `ssh://` ones.
+ */
+export function createSender(
+  endpoint: RuntimeEndpoint,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  ssh: SshOptions = {},
+): RuntimeSender {
+  return endpoint.transport === "ssh"
+    ? createSshSender(endpoint, ssh, timeoutMs, signal)
+    : createSocketSender(endpoint, timeoutMs, signal);
+}
+
+/**
+ * Build a sender that runs `socat` on the remote host over SSH for every
+ * command: the command goes in on stdin, HAProxy's reply comes back on
+ * stdout. SSH runs in batch mode, so it never prompts, and only accepts a
+ * host key from `hostKeys` (or, without them, the user's known_hosts).
+ */
+export function createSshSender(
+  endpoint: Extract<RuntimeEndpoint, { transport: "ssh" }>,
+  options: SshOptions,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): RuntimeSender {
+  const hostKeys = (options.hostKeys ?? []).map((k) => k.trim()).filter((k) =>
+    k !== ""
+  );
+  for (const key of hostKeys) {
+    if (!/^[A-Za-z0-9@.-]+ [A-Za-z0-9+/]+={0,3}(?: [^\r\n]*)?$/.test(key)) {
+      throw new Error(
+        `Invalid SSH host key ${
+          JSON.stringify(key.slice(0, 40))
+        }: give "<type> <base64> [comment]"`,
+      );
+    }
+  }
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const remote = `${
+    options.become ? "sudo -n " : ""
+  }socat -t ${seconds} -T ${seconds} - UNIX-CONNECT:${endpoint.path}`;
+
+  return async (command: string): Promise<string> => {
+    signal?.throwIfAborted();
+    const args = [
+      "-T",
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      `ConnectTimeout=${seconds}`,
+      "-o",
+      "StrictHostKeyChecking=yes",
+    ];
+    let knownHosts: string | null = null;
+    if (hostKeys.length > 0) {
+      knownHosts = await Deno.makeTempFile({ prefix: "haproxy-ssh-hosts-" });
+      await Deno.writeTextFile(
+        knownHosts,
+        hostKeys.map((k) => `${endpoint.hostname} ${k}\n`).join(""),
+      );
+      args.push(
+        "-o",
+        `UserKnownHostsFile=${knownHosts}`,
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        `HostKeyAlias=${endpoint.hostname}`,
+      );
+    }
+    if (options.identityFile) {
+      args.push("-i", options.identityFile, "-o", "IdentitiesOnly=yes");
+    }
+    if (endpoint.port !== null) args.push("-p", String(endpoint.port));
+    if (endpoint.user !== null) args.push("-l", endpoint.user);
+    args.push("--", endpoint.hostname, remote);
+
+    const timeout = AbortSignal.timeout(timeoutMs + 5_000);
+    // The ssh:// transport needs the ssh client. Host, user, port and path are
+    // validated in parseEndpoint, the command itself goes over stdin.
+    // swamp-quality-ignore deno-command
+    const child = new Deno.Command(options.sshCommand ?? "ssh", {
+      args,
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    }).spawn();
+    try {
+      const writer = child.stdin.getWriter();
+      // ssh may already have exited (no route, refused key): the write then
+      // fails with a broken pipe, and its exit code and stderr below say why.
+      await writer.write(new TextEncoder().encode(`${command}\n`)).catch(
+        () => {},
+      );
+      await writer.close().catch(() => {});
+      const [status, stdout, stderr] = await Promise.all([
+        child.status,
+        readLimited(child.stdout, command),
+        new Response(child.stderr).text(),
+      ]);
+      if (timeout.aborted) {
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for HAProxy on ${endpoint.hostname} to answer "${command}"`,
+        );
+      }
+      signal?.throwIfAborted();
+      if (!status.success) {
+        const detail = stderr.trim().split("\n").slice(-5).join("; ") ||
+          `exit code ${status.code}`;
+        throw new Error(
+          status.code === 255
+            ? `SSH to ${endpoint.hostname} failed: ${detail}`
+            : `Runtime API on ${endpoint.hostname} (${endpoint.path}) failed: ${detail}`,
+        );
+      }
+      return stdout;
+    } catch (err) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      throw err;
+    } finally {
+      if (knownHosts) await Deno.remove(knownHosts).catch(() => {});
+    }
+  };
+}
+
+async function readLimited(
+  stream: ReadableStream<Uint8Array>,
+  command: string,
+): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    total += chunk.length;
+    if (total > MAX_REPLY_BYTES) {
+      await stream.cancel().catch(() => {});
+      throw new Error(
+        `Reply to "${command}" exceeded ${MAX_REPLY_BYTES} bytes`,
+      );
+    }
+    chunks.push(chunk);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return new TextDecoder().decode(out);
+}
+
 /**
  * Build a sender that opens a fresh connection to `endpoint` for every
  * command and reads until HAProxy closes it, or `timeoutMs` passes.
  */
 export function createSocketSender(
-  endpoint: RuntimeEndpoint,
+  endpoint: Exclude<RuntimeEndpoint, { transport: "ssh" }>,
   timeoutMs: number,
   signal?: AbortSignal,
 ): RuntimeSender {

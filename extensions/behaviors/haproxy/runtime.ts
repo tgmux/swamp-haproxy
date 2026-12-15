@@ -2,7 +2,7 @@
  * HAProxy Runtime API behavior.
  *
  * Talks to HAProxy's admin socket (unix or TCP `stats socket ... level
- * admin`) to read live process and proxy statistics and to make live,
+ * admin`, locally or on another host over SSH) to read live process and proxy statistics and to make live,
  * non-persistent changes: server state, weight and address, health checks,
  * dynamic servers, map entries and ACL entries. Changes take effect
  * immediately with no reload, and are lost when HAProxy restarts unless they
@@ -13,7 +13,7 @@
  */
 import { z } from "npm:zod@4";
 import {
-  createSocketSender,
+  createSender,
   escapeWord,
   parseAclEntries,
   parseEndpoint,
@@ -33,7 +33,16 @@ import { nameKey, patternKey, serverKey } from "./_lib/names.ts";
 /** Connection settings shared by every method. */
 const GlobalArgsSchema = z.object({
   socket: z.string().min(1).describe(
-    "Admin socket: unix:///run/haproxy/admin.sock, a bare absolute path, or tcp://host:port. The socket must be declared with `level admin`.",
+    "Admin socket: unix:///run/haproxy/admin.sock, a bare absolute path, tcp://host:port, or ssh://[user@]host[:port]/run/haproxy/admin.sock for a unix socket on another host (needs socat there). The socket must be declared with `level admin`.",
+  ),
+  sshIdentityFile: z.string().min(1).optional().describe(
+    "ssh:// only: private key file to log in with. Defaults to the SSH client's own configuration.",
+  ),
+  sshHostKeys: z.array(z.string()).optional().describe(
+    "ssh:// only: the host's public keys (\"<type> <base64> [comment]\"); no other key is accepted. Without them the host must already be in the user's known_hosts.",
+  ),
+  sshBecome: z.boolean().default(false).describe(
+    "ssh:// only: run socat with `sudo -n`, for a socket only root can open.",
   ),
   timeoutMs: z.number().int().positive().default(10_000).describe(
     "Per-command timeout in milliseconds.",
@@ -193,17 +202,22 @@ const aclRef = z.string().min(1).describe(
 const STATE_REPLIES = [/^No need to change/i];
 const ADDR_REPLIES = [/changed from/i, /^no need to change/i];
 
+/** Build the sender the global arguments describe. */
+function senderFrom(g: GlobalArgs, signal?: AbortSignal): RuntimeSender {
+  return createSender(parseEndpoint(g.socket), g.timeoutMs, signal, {
+    identityFile: g.sshIdentityFile,
+    hostKeys: g.sshHostKeys,
+    become: g.sshBecome,
+  });
+}
+
 /** Open a sender for this run. */
 function senderFor(ctx: Ctx): RuntimeSender {
   ctx.logger.info("{method}: using HAProxy Runtime API at {socket}", {
     method: ctx.methodName ?? "run",
     socket: ctx.globalArgs.socket,
   });
-  return createSocketSender(
-    parseEndpoint(ctx.globalArgs.socket),
-    ctx.globalArgs.timeoutMs,
-    ctx.signal,
-  );
+  return senderFrom(ctx.globalArgs, ctx.signal);
 }
 
 function num(v: string | undefined): number | null {
@@ -357,7 +371,7 @@ async function writeAcl(
 /** HAProxy Runtime API behavior: live stats and live changes. */
 export const behavior = {
   type: "@dodgy-cloud/haproxy/runtime",
-  version: "2026.12.14.3",
+  version: "2026.12.14.5",
   globalArguments: GlobalArgsSchema,
   upgrades: [
     {
@@ -370,6 +384,12 @@ export const behavior = {
       toVersion: "2026.12.14.3",
       description:
         "Map and ACL instances are named one-to-one from their file path; global arguments unchanged",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.14.5",
+      description:
+        "ssh:// sockets and the optional sshIdentityFile, sshHostKeys and sshBecome global arguments; existing arguments unchanged",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -431,10 +451,10 @@ export const behavior = {
         "The Runtime API socket answers and grants admin level, which changes need",
       labels: ["live"],
       execute: async (context: { globalArgs: GlobalArgs }) => {
-        const { socket, timeoutMs } = context.globalArgs;
+        const { socket } = context.globalArgs;
         let level: string;
         try {
-          const send = createSocketSender(parseEndpoint(socket), timeoutMs);
+          const send = senderFrom(context.globalArgs);
           level = (await send("show cli level")).trim();
         } catch (err) {
           return {

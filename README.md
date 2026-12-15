@@ -43,6 +43,38 @@ swamp behavior run lb1 setMapEntry --input map=/etc/haproxy/maps/hosts.map \
   --input key=shop.example.com --input value=app
 ```
 
+### Over SSH
+
+A unix socket on another host is reached with an `ssh://` socket. Each command
+runs `socat` on that host over a fresh SSH session, so no admin port has to
+listen on the network. The host needs `socat`, and the SSH user must be able to
+open the socket, directly or with `sshBecome` (`sudo -n`).
+
+```yaml
+globalArguments:
+  socket: ssh://ops@lb1.example.com/run/haproxy/admin.sock
+  sshIdentityFile: /home/ops/.ssh/id_ed25519
+  sshHostKeys:
+    - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... root@lb1
+  sshBecome: true
+```
+
+SSH runs in batch mode and never prompts. With `sshHostKeys` only those keys are
+accepted, and the user's known_hosts is neither read nor written; without them
+the host must already be in known_hosts. Other settings, such as a jump host,
+come from the user's `~/.ssh/config`. The remote path may only contain letters,
+digits and `. _ / @ + -`.
+
+| Global argument   | Default  | Meaning                                                                           |
+| ----------------- | -------- | --------------------------------------------------------------------------------- |
+| `socket`          | required | `unix:///path`, a bare path, `tcp://host:port` or `ssh://[user@]host[:port]/path` |
+| `timeoutMs`       | `10000`  | Per-command timeout                                                               |
+| `sshIdentityFile` | none     | `ssh://` only: private key to log in with                                         |
+| `sshHostKeys`     | none     | `ssh://` only: accepted host keys                                                 |
+| `sshBecome`       | `false`  | `ssh://` only: run socat with `sudo -n`                                           |
+
+### Methods
+
 | Method                 | What it does                                                                  |
 | ---------------------- | ----------------------------------------------------------------------------- |
 | `info`                 | `show info` into the `info` resource                                          |
